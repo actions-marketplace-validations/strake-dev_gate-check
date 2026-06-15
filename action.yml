@@ -6,16 +6,23 @@ branding:
   color: 'orange'
 
 inputs:
+  service:
+    description: 'Strake service slug, e.g. api-gateway. Prefer this over service-id.'
+    required: false
   strake-deploy-token:
     description: 'Strake deploy token (Settings → Deploy Tokens).'
     required: true
   service-id:
-    description: 'Strake service UUID (Settings → Services → copy ID).'
-    required: true
+    description: 'Deprecated: Strake service UUID. Use service instead.'
+    required: false
   strake-api-url:
     description: 'Strake API base URL. Override only for self-hosted deployments.'
     required: false
     default: 'https://api.strake.dev'
+  strake-app-url:
+    description: 'Strake app URL used for dashboard links.'
+    required: false
+    default: 'https://strake.dev'
   fail-on-hold:
     description: 'Exit non-zero on HOLD (blocks the merge). CRITICAL always exits non-zero. Default false — HOLD warns via annotation but does not fail.'
     required: false
@@ -31,7 +38,7 @@ inputs:
 
 outputs:
   verdict:
-    description: 'One of: go | hold | critical'
+    description: 'One of: go | hold | critical | not_evaluated'
     value: ${{ steps.check.outputs.verdict }}
   reason:
     description: 'Human-readable reason from the gate engine.'
@@ -58,14 +65,20 @@ runs:
       env:
         STRAKE_API_URL: ${{ inputs.strake-api-url }}
         STRAKE_TOKEN: ${{ inputs.strake-deploy-token }}
+        STRAKE_SERVICE: ${{ inputs.service }}
         STRAKE_SERVICE_ID: ${{ inputs.service-id }}
       run: |
         set -euo pipefail
+        SERVICE_REF="${STRAKE_SERVICE:-${STRAKE_SERVICE_ID:-}}"
+        if [ -z "$SERVICE_REF" ]; then
+          echo "::error::Strake gate check requires 'service' (slug) or legacy 'service-id' (UUID)"
+          exit 2
+        fi
 
         RESPONSE=$(curl -sS --fail-with-body \
           --max-time 15 \
           -H "Authorization: Bearer ${STRAKE_TOKEN}" \
-          "${STRAKE_API_URL}/v1/gate/${STRAKE_SERVICE_ID}/check") \
+          "${STRAKE_API_URL}/v1/gate/${SERVICE_REF}/check") \
           || { echo "::error::Strake gate check request failed"; exit 2; }
 
         # Parse with jq if available; fall back to grep for minimal runners.
@@ -112,6 +125,9 @@ runs:
           go)
             echo "::notice title=Strake Gate::GO — $REASON"
             ;;
+          not_evaluated)
+            echo "::notice title=Strake Gate::NOT EVALUATED — $REASON"
+            ;;
           hold)
             echo "::warning title=Strake Gate::HOLD — $REASON"
             ;;
@@ -132,9 +148,14 @@ runs:
         DEP_CHANGES_DISPLAY: ${{ steps.check.outputs.dep_changes_display }}
         DEP_CHANGES_REASON: ${{ steps.check.outputs.dep_changes_reason }}
         DEP_CHANGES_LOCKFILE: ${{ steps.check.outputs.dep_changes_lockfile }}
+        FAIL_ON_HOLD: ${{ inputs.fail-on-hold }}
+        STRAKE_APP_URL: ${{ inputs.strake-app-url }}
+        STRAKE_ACTION_PATH: ${{ github.action_path }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |
+          const { renderPrComment, MARKER } = require(`${process.env.STRAKE_ACTION_PATH}/src/pr-comment`);
+
           const verdict = process.env.VERDICT;
           const reason = process.env.REASON || '';
           const service = process.env.SERVICE || '';
@@ -143,44 +164,21 @@ runs:
           const depDisplay = process.env.DEP_CHANGES_DISPLAY || '';
           const depReason = process.env.DEP_CHANGES_REASON || '';
           const depLockfile = process.env.DEP_CHANGES_LOCKFILE || '';
+          const failOnHold = process.env.FAIL_ON_HOLD === 'true';
+          const appUrl = process.env.STRAKE_APP_URL || 'https://strake.dev';
 
-          const MARKER = '<!-- strake-gate-check-comment -->';
-          const banner = {
-            go: '🟢 **GO** — safe to deploy',
-            hold: '🟡 **HOLD** — review signals before merge',
-            critical: '🔴 **CRITICAL** — do not deploy',
-          }[verdict] || `**${verdict.toUpperCase()}**`;
-
-          // Signal 5: dependency change section — only included when GitHub is connected
-          let depSection = '';
-          if (depLevel && depLevel !== 'unknown') {
-            const depIcon = { ok: '✅', warning: '⚠️', critical: '🚨' }[depLevel] || '🔍';
-            const depTitle = { ok: 'Clean', warning: 'Warning', critical: 'Critical' }[depLevel] || depLevel;
-            const lockfileNote = depLockfile ? ` \`${depLockfile}\`` : '';
-            depSection = [
-              '',
-              `<details>`,
-              `<summary>${depIcon} **Dependency Changes** — ${depDisplay}${lockfileNote}</summary>`,
-              '',
-              depReason ? `> ${depReason}` : '',
-              '',
-              `</details>`,
-            ].filter(Boolean).join('\n');
-          }
-
-          const body = [
-            MARKER,
-            `### Strake Gate Check`,
-            '',
-            banner,
-            '',
-            `- **Service:** \`${service}\``,
-            `- **Reason:** ${reason}`,
-            `- **Checked at:** ${checkedAt}`,
-            depSection,
-            '',
-            `<sub>Posted by [strake-dev/gate-check](https://strake.dev/docs) • [view service](https://strake.dev/app/gate)</sub>`,
-          ].filter((line) => line !== undefined).join('\n');
+          const body = renderPrComment({
+            verdict,
+            reason,
+            service,
+            checkedAt,
+            depLevel,
+            depDisplay,
+            depReason,
+            depLockfile,
+            failOnHold,
+            appUrl,
+          });
 
           const { owner, repo } = context.repo;
           const issue_number = context.payload.pull_request.number;
@@ -207,7 +205,7 @@ runs:
         FAIL_ON_HOLD: ${{ inputs.fail-on-hold }}
       run: |
         case "$VERDICT" in
-          go)       exit 0 ;;
+          go|not_evaluated) exit 0 ;;
           critical) exit 1 ;;
           hold)
             if [ "$FAIL_ON_HOLD" = "true" ]; then
